@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Virtual environment
+.venv/
+env/
+venv/
+
+# Models (large binary files)
+*.keras
+*.pt
+*.h5
+*.pth
+*.onnx
+
+# Video files
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Archives
+*.zip
+*.tar.gz
+*.rar
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Config (keep template, ignore local overrides)
+model_config.yaml
+plate_config.yaml
+train_augmentation.yaml
+hyper_params.json
+
+# Logs
+*.log
