@@ -3,8 +3,12 @@ import argparse
 import time
 import re
 import os
+import subprocess
+import threading
 import numpy as np
+from collections import deque
 from ultralytics import YOLO
+from tracker.plate_tracker import PlateTracker
 
 # ─────────────────────────────────────────────
 # CONFIG
@@ -150,7 +154,74 @@ def validate_plate(text):
     return text, False
 
 
-def open_source(source):
+# ─────────────────────────────────────────────
+# FFMPEG RTSP CAPTURE
+# ─────────────────────────────────────────────
+class FFmpegCapture:
+    def __init__(self, url, width=1280, height=720):
+        self.url = url
+        self.width = width
+        self.height = height
+        self.process = None
+        self.buf = deque(maxlen=10)
+        self.running = False
+        self.thread = None
+        self.lock = threading.Lock()
+        self._start()
+
+    def _start(self):
+        cmd = [
+            'ffmpeg',
+            '-rtsp_transport', 'tcp',
+            '-i', self.url,
+            '-f', 'image2pipe',
+            '-pix_fmt', 'bgr24',
+            '-vcodec', 'rawvideo',
+            '-s', f'{self.width}x{self.height}',
+            '-'
+        ]
+        self.process = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=10**8
+        )
+        self.running = True
+        self.thread = threading.Thread(target=self._reader, daemon=True)
+        self.thread.start()
+
+    def _reader(self):
+        frame_size = self.width * self.height * 3
+        while self.running and self.process and self.process.poll() is None:
+            raw = self.process.stdout.read(frame_size)
+            if len(raw) < frame_size:
+                break
+            frame = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3))
+            with self.lock:
+                self.buf.append(frame)
+
+    def read(self):
+        with self.lock:
+            if self.buf:
+                return True, self.buf[-1].copy()
+            return False, None
+
+    def release(self):
+        self.running = False
+        if self.thread:
+            self.thread.join(timeout=2)
+        if self.process:
+            self.process.kill()
+            self.process.wait()
+
+    def isOpened(self):
+        return self.process is not None and self.process.poll() is None
+
+
+def open_source(source, width=1280, height=720):
+    if source.lower().startswith('rtsp://') or source.lower().startswith('rtsps://'):
+        print(f'[INFO] Using FFmpeg for RTSP stream: {source}')
+        cap = FFmpegCapture(source, width, height)
+        if not cap.isOpened():
+            raise RuntimeError(f'Cannot open RTSP stream: {source}')
+        return cap
     cap = cv2.VideoCapture(int(source) if source.isdigit() else source)
     if not cap.isOpened():
         raise RuntimeError(f'Cannot open source: {source}')
@@ -205,6 +276,8 @@ def main():
     parser.add_argument('--conf',     type=float, default=0.5)
     parser.add_argument('--ocr-conf', type=float, default=0.7)
     parser.add_argument('--no-yolo',  action='store_true')
+    parser.add_argument('--no-track', action='store_true')
+    parser.add_argument('--track-iou', type=float, default=0.3)
     parser.add_argument('--width',    type=int, default=1280)
     parser.add_argument('--height',   type=int, default=720)
     args = parser.parse_args()
@@ -217,11 +290,14 @@ def main():
         yolo = YOLO(YOLO_MODEL_PATH)
         print('[INFO] YOLO loaded.')
 
+    # ── Tracker ───────────────────────────────────────────────────────────
+    tracker = None if args.no_track else PlateTracker(iou_threshold=args.track_iou)
+
     # ── Window ────────────────────────────────────────────────────────────
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW_NAME, args.width + SIDEBAR_W, args.height)
 
-    cap         = open_source(args.source)
+    cap         = open_source(args.source, args.width, args.height)
     seen_plates = {}
     log_entries = []
     DEDUP_SEC   = 5
@@ -236,7 +312,7 @@ def main():
         if not ret:
             print('[WARN] Frame grab failed. Reconnecting...')
             time.sleep(2)
-            cap = open_source(args.source)
+            cap = open_source(args.source, args.width, args.height)
             continue
 
         frame_count += 1
@@ -254,9 +330,22 @@ def main():
         if yolo is None:
             crops_coords.append((display.copy(), 0, 0, args.width, args.height))
         else:
+            raw_boxes = []
             for r in yolo(display, conf=args.conf, verbose=False):
                 for box in r.boxes:
                     x1, y1, x2, y2 = map(int, box.xyxy[0])
+                    conf = float(box.conf[0])
+                    raw_boxes.append((x1, y1, x2, y2, conf))
+
+            if tracker is not None and raw_boxes:
+                dets_np = np.array(raw_boxes, dtype=np.float32)
+                tracked = tracker.update(dets_np, display.shape[1], display.shape[0])
+            else:
+                tracked = [None for _ in raw_boxes]
+
+            if tracker is not None and raw_boxes:
+                for t in tracked:
+                    x1, y1, x2, y2 = int(t.x1), int(t.y1), int(t.x2), int(t.y2)
                     pad = 4
                     cx1 = max(0, x1 - pad)
                     cy1 = max(0, y1 - pad)
@@ -264,10 +353,20 @@ def main():
                     cy2 = min(display.shape[0], y2 + pad)
                     crop = display[cy1:cy2, cx1:cx2]
                     if crop.size > 0:
-                        crops_coords.append((crop, x1, y1, x2, y2))
+                        crops_coords.append((crop, x1, y1, x2, y2, t.id, t.confidence))
+            elif raw_boxes:
+                for x1, y1, x2, y2, conf in raw_boxes:
+                    pad = 4
+                    cx1 = max(0, x1 - pad)
+                    cy1 = max(0, y1 - pad)
+                    cx2 = min(display.shape[1], x2 + pad)
+                    cy2 = min(display.shape[0], y2 + pad)
+                    crop = display[cy1:cy2, cx1:cx2]
+                    if crop.size > 0:
+                        crops_coords.append((crop, x1, y1, x2, y2, None, conf))
 
         # ── OCR ───────────────────────────────────────────────────────────
-        for crop, x1, y1, x2, y2 in crops_coords:
+        for crop, x1, y1, x2, y2, track_id, detect_conf in crops_coords:
             try:
                 for text, conf in ocr.run(crop):
                     text = text.replace('_', '').strip().upper()
@@ -280,10 +379,13 @@ def main():
                             else BOX_CHECK if conf >= args.ocr_conf \
                             else BOX_LOW
 
+                    label = f'{text}  {conf:.2f}'
+                    if track_id is not None:
+                        label = f'#{track_id} {label}'
                     if yolo is not None:
                         cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
 
-                    draw_label(display, f'{text}  {conf:.2f}', x1, y1, color)
+                    draw_label(display, label, x1, y1, color)
 
                     if conf >= args.ocr_conf:
                         if now - seen_plates.get(text, 0) >= DEDUP_SEC:
