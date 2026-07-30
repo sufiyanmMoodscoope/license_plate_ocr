@@ -351,6 +351,7 @@ def main():
     parser.add_argument('--no-track', action='store_true')
     parser.add_argument('--track-iou', type=float, default=0.3)
     parser.add_argument('--skip', type=int, default=3)
+    parser.add_argument('--ocr-mode', choices=['direct', 'two-step'], default='direct')
     parser.add_argument('--width',    type=int, default=1280)
     parser.add_argument('--height',   type=int, default=720)
     args = parser.parse_args()
@@ -400,52 +401,67 @@ def main():
 
         do_process = (frame_count % args.skip == 0)
 
-        # ── Detect ────────────────────────────────────────────────────────
-        crops_coords = []
+        # ── Detect (every Nth frame) ─────────────────────────────
+        raw_boxes = []
         if do_process:
-            if yolo is None:
-                crops_coords.append((display.copy(), 0, 0, args.width, args.height))
-            else:
-                raw_boxes = []
+            if yolo is not None:
                 for r in yolo(display, conf=args.conf, verbose=False):
                     for box in r.boxes:
                         x1, y1, x2, y2 = map(int, box.xyxy[0])
                         conf = float(box.conf[0])
                         raw_boxes.append((x1, y1, x2, y2, conf))
 
-                if tracker is not None and raw_boxes:
-                    dets_np = np.array(raw_boxes, dtype=np.float32)
-                    tracked = tracker.update(dets_np, display.shape[1], display.shape[0])
-                else:
-                    tracked = [None for _ in raw_boxes]
+        # ── Track (every frame — predicts on skip, updates on process)
+        active_tracks = []
+        if tracker is not None:
+            if do_process and raw_boxes:
+                dets_np = np.array(raw_boxes, dtype=np.float32)
+                active_tracks = tracker.update(dets_np, display.shape[1], display.shape[0])
+            else:
+                active_tracks = tracker.update(np.empty((0, 5), dtype=np.float32),
+                                               display.shape[1], display.shape[0])
 
-                if tracker is not None and raw_boxes:
-                    for t in tracked:
-                        x1, y1, x2, y2 = int(t.x1), int(t.y1), int(t.x2), int(t.y2)
-                        pad = 4
-                        cx1 = max(0, x1 - pad)
-                        cy1 = max(0, y1 - pad)
-                        cx2 = min(display.shape[1], x2 + pad)
-                        cy2 = min(display.shape[0], y2 + pad)
-                        crop = display[cy1:cy2, cx1:cx2]
-                        if crop.size > 0:
-                            crops_coords.append((crop, x1, y1, x2, y2, t.id, t.confidence))
-                elif raw_boxes:
-                    for x1, y1, x2, y2, conf in raw_boxes:
-                        pad = 4
-                        cx1 = max(0, x1 - pad)
-                        cy1 = max(0, y1 - pad)
-                        cx2 = min(display.shape[1], x2 + pad)
-                        cy2 = min(display.shape[0], y2 + pad)
-                        crop = display[cy1:cy2, cx1:cx2]
-                        if crop.size > 0:
-                            crops_coords.append((crop, x1, y1, x2, y2, None, conf))
-
-        # ── OCR ───────────────────────────────────────────────────────────
+        # ── Build crops + run OCR (process frames only) ──────────
         if do_process:
+            if yolo is None:
+                crops_coords = [(display.copy(), 0, 0, args.width, args.height, None, 1.0)]
+            elif tracker is not None:
+                crops_coords = []
+                for t in active_tracks:
+                    x1, y1, x2, y2 = int(t.x1), int(t.y1), int(t.x2), int(t.y2)
+                    pad = 4
+                    cx1 = max(0, x1 - pad)
+                    cy1 = max(0, y1 - pad)
+                    cx2 = min(display.shape[1], x2 + pad)
+                    cy2 = min(display.shape[0], y2 + pad)
+                    crop = display[cy1:cy2, cx1:cx2]
+                    if crop.size > 0:
+                        crops_coords.append((crop, x1, y1, x2, y2, t.id, t.confidence))
+            else:
+                crops_coords = []
+                for x1, y1, x2, y2, conf in raw_boxes:
+                    pad = 4
+                    cx1 = max(0, x1 - pad)
+                    cy1 = max(0, y1 - pad)
+                    cx2 = min(display.shape[1], x2 + pad)
+                    cy2 = min(display.shape[0], y2 + pad)
+                    crop = display[cy1:cy2, cx1:cx2]
+                    if crop.size > 0:
+                        crops_coords.append((crop, x1, y1, x2, y2, None, conf))
+
+            # ── OCR ─────────────────────────────────────────────
             for crop, x1, y1, x2, y2, track_id, detect_conf in crops_coords:
+                # Two-step: save crop to disk, read back (comparison test)
+                ocr_input = crop
+                if args.ocr_mode == 'two-step':
+                    os.makedirs('crops', exist_ok=True)
+                    crop_path = os.path.join('crops', f'crop_{frame_count}_{track_id or 0}.jpg')
+                    cv2.imwrite(crop_path, crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                    ocr_input = cv2.imread(crop_path)
+                    if ocr_input is None:
+                        continue
                 try:
-                    for text, conf in ocr.run(crop):
+                    for text, conf in ocr.run(ocr_input):
                         text = text.replace('_', '').strip().upper()
                         if not text:
                             continue
@@ -459,9 +475,8 @@ def main():
                         label = f'{text}  {conf:.2f}'
                         if track_id is not None:
                             label = f'#{track_id} {label}'
-                        if yolo is not None:
-                            cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
 
+                        cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
                         draw_label(display, label, x1, y1, color)
 
                         if conf >= args.ocr_conf:
@@ -481,12 +496,20 @@ def main():
                 except Exception as e:
                     print(f'[OCR ERROR] {e}')
 
+        # ── Draw predicted track boxes (every frame) ────────────
+        if yolo is not None and tracker is not None:
+            for t in active_tracks:
+                x1, y1, x2, y2 = int(t.x1), int(t.y1), int(t.x2), int(t.y2)
+                cv2.rectangle(display, (x1, y1), (x2, y2), BOX_CHECK, 1)
+                cv2.putText(display, f'#{t.id}', (x1, y1 - 6),
+                            FONT, 0.4, BOX_CHECK, 1, cv2.LINE_AA)
+
         # ── HUD ───────────────────────────────────────────────────────────
         cv2.putText(display, f'FPS: {fps_display:.1f}',
                     (10, 28), FONT, 0.7, (255, 255, 0), 2, cv2.LINE_AA)
         cv2.putText(display, f'Plates: {len(seen_plates)}',
                     (10, 56), FONT, 0.6, (200, 200, 200), 1, cv2.LINE_AA)
-        cv2.putText(display, f'OCR: [{ocr.mode}]',
+        cv2.putText(display, f'OCR: [{ocr.mode}] [{args.ocr_mode}]',
                     (10, 80), FONT, 0.5, (150, 150, 150), 1, cv2.LINE_AA)
         cv2.putText(display, 'Q/ESC to quit',
                     (args.width - 160, 28), FONT, 0.5, (150, 150, 150), 1, cv2.LINE_AA)
