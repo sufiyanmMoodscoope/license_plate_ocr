@@ -252,8 +252,15 @@ class OnvifShutter:
             return
         try:
             settings = self.imaging.GetImagingSettings({'VideoSourceToken': self.video_source_token})
-            settings.Exposure.Mode = 'MANUAL'
-            settings.Exposure.ExposureTime = self.shutter_speed
+            if settings.Exposure is None:
+                from onvif import ONVIFCamera
+                expose = self.imaging.CreateType('Exposure')
+                expose.Mode = 'MANUAL'
+                expose.ExposureTime = self.shutter_speed
+                settings.Exposure = expose
+            else:
+                settings.Exposure.Mode = 'MANUAL'
+                settings.Exposure.ExposureTime = self.shutter_speed
             self.imaging.SetImagingSettings({
                 'VideoSourceToken': self.video_source_token,
                 'ImagingSettings': settings
@@ -292,7 +299,8 @@ class FFmpegCapture:
             '-f', 'image2pipe',
             '-pix_fmt', 'bgr24',
             '-vcodec', 'rawvideo',
-            '-s', f'{self.width}x{self.height}',
+            '-vf', f'scale={self.width}:{self.height}',
+            '-loglevel', 'warning',
             '-'
         ]
         self.process = subprocess.Popen(
@@ -326,7 +334,12 @@ class FFmpegCapture:
             return False, None
 
     def isOpened(self):
-        return self.first_frame.wait(timeout=10) and self.running
+        ok = self.first_frame.wait(timeout=30) and self.running
+        if not ok and self.process and self.process.poll() is not None:
+            err = self.process.stderr.read().decode(errors='replace')[:2000]
+            if err.strip():
+                print(f'[FFMPEG STDERR] {err.strip()}')
+        return ok
 
     def release(self):
         self.running = False
@@ -342,10 +355,12 @@ def open_source(source, width=1280, height=720):
         if shutil.which('ffmpeg'):
             print(f'[INFO] Using FFmpeg for RTSP stream: {source}')
             cap = FFmpegCapture(source, width, height)
-            if not cap.isOpened():
-                raise RuntimeError(f'Cannot open RTSP stream: {source}')
-            return cap
-        print('[INFO] FFmpeg not found — using OpenCV for RTSP (less stable)')
+            if cap.isOpened():
+                return cap
+            cap.release()
+            print('[WARN] FFmpeg failed — falling back to OpenCV for RTSP')
+        else:
+            print('[INFO] FFmpeg not found — using OpenCV for RTSP (less stable)')
         cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     else:
