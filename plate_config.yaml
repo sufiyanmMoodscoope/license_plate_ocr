@@ -1,0 +1,8 @@
+max_plate_slots: 10
+alphabet: '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_'
+pad_char: '_'
+img_height: 80
+img_width: 160
+keep_aspect_ratio: true       # ← Changed: preserves plate shape
+interpolation: area           # ← Changed: sharper text edges
+image_color_mode: rgb

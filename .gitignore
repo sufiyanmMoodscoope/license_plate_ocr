@@ -10,12 +10,6 @@ build/
 env/
 venv/
 
-# Models (large binary files)
-*.keras
-*.pt
-*.h5
-*.pth
-*.onnx
 
 # Video files
 *.mp4
@@ -38,11 +32,7 @@ venv/
 Thumbs.db
 .DS_Store
 
-# Config (keep template, ignore local overrides)
-model_config.yaml
-plate_config.yaml
-train_augmentation.yaml
-hyper_params.json
+
 
 # Logs
 *.log
