@@ -5,8 +5,9 @@ import re
 import os
 import subprocess
 import threading
+import shutil
 import numpy as np
-from collections import deque
+from datetime import datetime
 from ultralytics import YOLO
 from tracker.plate_tracker import PlateTracker
 
@@ -154,6 +155,61 @@ def validate_plate(text):
     return text, False
 
 
+def draw_text_image(text, w=320, h=60):
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    img[:] = (25, 25, 25)
+    scale = 1.0
+    (tw, th), _ = cv2.getTextSize(text, FONT, scale, 2)
+    while tw > w - 20 and scale > 0.3:
+        scale -= 0.1
+        (tw, th), _ = cv2.getTextSize(text, FONT, scale, 2)
+    cx = (w - tw) // 2
+    cy = (h + th) // 2
+    cv2.putText(img, text, (cx, cy), FONT, scale, (0, 230, 80), 2, cv2.LINE_AA)
+    return img
+
+
+def save_collage(full_frame, crop, text, out_dir='images'):
+    os.makedirs(out_dir, exist_ok=True)
+
+    col_w = 360
+
+    # Full frame row
+    ff_h, ff_w = full_frame.shape[:2]
+    scale = min(col_w / ff_w, 240 / ff_h)
+    nw, nh = int(ff_w * scale), int(ff_h * scale)
+    full_small = cv2.resize(full_frame, (nw, nh))
+    full_row = np.zeros((240, col_w, 3), dtype=np.uint8)
+    xoff = (col_w - nw) // 2
+    yoff = (240 - nh) // 2
+    full_row[yoff:yoff+nh, xoff:xoff+nw] = full_small
+
+    # Crop row
+    ch, cw = crop.shape[:2]
+    scale = min(col_w / cw, 120 / ch)
+    nw, nh = int(cw * scale), int(ch * scale)
+    crop_small = cv2.resize(crop, (nw, nh))
+    crop_row = np.zeros((120, col_w, 3), dtype=np.uint8)
+    xoff = (col_w - nw) // 2
+    yoff = (120 - nh) // 2
+    crop_row[yoff:yoff+nh, xoff:xoff+nw] = crop_small
+
+    # Text row
+    text_img = draw_text_image(text, w=col_w)
+
+    # Stack vertically
+    collage = np.vstack([full_row, crop_row, text_img])
+
+    # Border
+    collage = cv2.copyMakeBorder(collage, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=(60, 60, 60))
+
+    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+    clean = re.sub(r'[^A-Z0-9]', '', text)
+    filename = f'{ts}_{clean}.jpg'
+    cv2.imwrite(os.path.join(out_dir, filename), collage, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    print(f'[SAVED] {os.path.join(out_dir, filename)}')
+
+
 # ─────────────────────────────────────────────
 # FFMPEG RTSP CAPTURE
 # ─────────────────────────────────────────────
@@ -163,16 +219,20 @@ class FFmpegCapture:
         self.width = width
         self.height = height
         self.process = None
-        self.buf = deque(maxlen=10)
+        self.latest_frame = None
         self.running = False
         self.thread = None
         self.lock = threading.Lock()
+        self.first_frame = threading.Event()
         self._start()
 
     def _start(self):
         cmd = [
             'ffmpeg',
             '-rtsp_transport', 'tcp',
+            '-re',
+            '-analyzeduration', '500000',
+            '-probesize', '500000',
             '-i', self.url,
             '-f', 'image2pipe',
             '-pix_fmt', 'bgr24',
@@ -181,7 +241,7 @@ class FFmpegCapture:
             '-'
         ]
         self.process = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=10**8
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**8
         )
         self.running = True
         self.thread = threading.Thread(target=self._reader, daemon=True)
@@ -195,13 +255,23 @@ class FFmpegCapture:
                 break
             frame = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3))
             with self.lock:
-                self.buf.append(frame)
+                if self.latest_frame is None:
+                    self.first_frame.set()
+                self.latest_frame = frame
+
+        if self.process and self.process.poll() is not None:
+            err = self.process.stderr.read().decode(errors='replace')[:2000]
+            if err.strip():
+                print(f'[FFMPEG STDERR] {err.strip()}')
 
     def read(self):
         with self.lock:
-            if self.buf:
-                return True, self.buf[-1].copy()
+            if self.latest_frame is not None:
+                return True, self.latest_frame.copy()
             return False, None
+
+    def isOpened(self):
+        return self.first_frame.wait(timeout=10) and self.running
 
     def release(self):
         self.running = False
@@ -211,18 +281,20 @@ class FFmpegCapture:
             self.process.kill()
             self.process.wait()
 
-    def isOpened(self):
-        return self.process is not None and self.process.poll() is None
-
 
 def open_source(source, width=1280, height=720):
     if source.lower().startswith('rtsp://') or source.lower().startswith('rtsps://'):
-        print(f'[INFO] Using FFmpeg for RTSP stream: {source}')
-        cap = FFmpegCapture(source, width, height)
-        if not cap.isOpened():
-            raise RuntimeError(f'Cannot open RTSP stream: {source}')
-        return cap
-    cap = cv2.VideoCapture(int(source) if source.isdigit() else source)
+        if shutil.which('ffmpeg'):
+            print(f'[INFO] Using FFmpeg for RTSP stream: {source}')
+            cap = FFmpegCapture(source, width, height)
+            if not cap.isOpened():
+                raise RuntimeError(f'Cannot open RTSP stream: {source}')
+            return cap
+        print('[INFO] FFmpeg not found — using OpenCV for RTSP (less stable)')
+        cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    else:
+        cap = cv2.VideoCapture(int(source) if source.isdigit() else source)
     if not cap.isOpened():
         raise RuntimeError(f'Cannot open source: {source}')
     return cap
@@ -278,6 +350,7 @@ def main():
     parser.add_argument('--no-yolo',  action='store_true')
     parser.add_argument('--no-track', action='store_true')
     parser.add_argument('--track-iou', type=float, default=0.3)
+    parser.add_argument('--skip', type=int, default=3)
     parser.add_argument('--width',    type=int, default=1280)
     parser.add_argument('--height',   type=int, default=720)
     args = parser.parse_args()
@@ -325,83 +398,88 @@ def main():
 
         display = cv2.resize(frame, (args.width, args.height))
 
+        do_process = (frame_count % args.skip == 0)
+
         # ── Detect ────────────────────────────────────────────────────────
         crops_coords = []
-        if yolo is None:
-            crops_coords.append((display.copy(), 0, 0, args.width, args.height))
-        else:
-            raw_boxes = []
-            for r in yolo(display, conf=args.conf, verbose=False):
-                for box in r.boxes:
-                    x1, y1, x2, y2 = map(int, box.xyxy[0])
-                    conf = float(box.conf[0])
-                    raw_boxes.append((x1, y1, x2, y2, conf))
-
-            if tracker is not None and raw_boxes:
-                dets_np = np.array(raw_boxes, dtype=np.float32)
-                tracked = tracker.update(dets_np, display.shape[1], display.shape[0])
+        if do_process:
+            if yolo is None:
+                crops_coords.append((display.copy(), 0, 0, args.width, args.height))
             else:
-                tracked = [None for _ in raw_boxes]
+                raw_boxes = []
+                for r in yolo(display, conf=args.conf, verbose=False):
+                    for box in r.boxes:
+                        x1, y1, x2, y2 = map(int, box.xyxy[0])
+                        conf = float(box.conf[0])
+                        raw_boxes.append((x1, y1, x2, y2, conf))
 
-            if tracker is not None and raw_boxes:
-                for t in tracked:
-                    x1, y1, x2, y2 = int(t.x1), int(t.y1), int(t.x2), int(t.y2)
-                    pad = 4
-                    cx1 = max(0, x1 - pad)
-                    cy1 = max(0, y1 - pad)
-                    cx2 = min(display.shape[1], x2 + pad)
-                    cy2 = min(display.shape[0], y2 + pad)
-                    crop = display[cy1:cy2, cx1:cx2]
-                    if crop.size > 0:
-                        crops_coords.append((crop, x1, y1, x2, y2, t.id, t.confidence))
-            elif raw_boxes:
-                for x1, y1, x2, y2, conf in raw_boxes:
-                    pad = 4
-                    cx1 = max(0, x1 - pad)
-                    cy1 = max(0, y1 - pad)
-                    cx2 = min(display.shape[1], x2 + pad)
-                    cy2 = min(display.shape[0], y2 + pad)
-                    crop = display[cy1:cy2, cx1:cx2]
-                    if crop.size > 0:
-                        crops_coords.append((crop, x1, y1, x2, y2, None, conf))
+                if tracker is not None and raw_boxes:
+                    dets_np = np.array(raw_boxes, dtype=np.float32)
+                    tracked = tracker.update(dets_np, display.shape[1], display.shape[0])
+                else:
+                    tracked = [None for _ in raw_boxes]
+
+                if tracker is not None and raw_boxes:
+                    for t in tracked:
+                        x1, y1, x2, y2 = int(t.x1), int(t.y1), int(t.x2), int(t.y2)
+                        pad = 4
+                        cx1 = max(0, x1 - pad)
+                        cy1 = max(0, y1 - pad)
+                        cx2 = min(display.shape[1], x2 + pad)
+                        cy2 = min(display.shape[0], y2 + pad)
+                        crop = display[cy1:cy2, cx1:cx2]
+                        if crop.size > 0:
+                            crops_coords.append((crop, x1, y1, x2, y2, t.id, t.confidence))
+                elif raw_boxes:
+                    for x1, y1, x2, y2, conf in raw_boxes:
+                        pad = 4
+                        cx1 = max(0, x1 - pad)
+                        cy1 = max(0, y1 - pad)
+                        cx2 = min(display.shape[1], x2 + pad)
+                        cy2 = min(display.shape[0], y2 + pad)
+                        crop = display[cy1:cy2, cx1:cx2]
+                        if crop.size > 0:
+                            crops_coords.append((crop, x1, y1, x2, y2, None, conf))
 
         # ── OCR ───────────────────────────────────────────────────────────
-        for crop, x1, y1, x2, y2, track_id, detect_conf in crops_coords:
-            try:
-                for text, conf in ocr.run(crop):
-                    text = text.replace('_', '').strip().upper()
-                    if not text:
-                        continue
+        if do_process:
+            for crop, x1, y1, x2, y2, track_id, detect_conf in crops_coords:
+                try:
+                    for text, conf in ocr.run(crop):
+                        text = text.replace('_', '').strip().upper()
+                        if not text:
+                            continue
 
-                    text, is_valid = validate_plate(text)
+                        text, is_valid = validate_plate(text)
 
-                    color = BOX_VALID if (is_valid and conf >= args.ocr_conf) \
-                            else BOX_CHECK if conf >= args.ocr_conf \
-                            else BOX_LOW
+                        color = BOX_VALID if (is_valid and conf >= args.ocr_conf) \
+                                else BOX_CHECK if conf >= args.ocr_conf \
+                                else BOX_LOW
 
-                    label = f'{text}  {conf:.2f}'
-                    if track_id is not None:
-                        label = f'#{track_id} {label}'
-                    if yolo is not None:
-                        cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
+                        label = f'{text}  {conf:.2f}'
+                        if track_id is not None:
+                            label = f'#{track_id} {label}'
+                        if yolo is not None:
+                            cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
 
-                    draw_label(display, label, x1, y1, color)
+                        draw_label(display, label, x1, y1, color)
 
-                    if conf >= args.ocr_conf:
-                        if now - seen_plates.get(text, 0) >= DEDUP_SEC:
-                            seen_plates[text] = now
-                            log_entries.append({
-                                'plate': text,
-                                'conf':  conf,
-                                'valid': is_valid,
-                                'time':  time.strftime('%H:%M:%S'),
-                            })
-                            tag = '✅ VALID' if is_valid else '⚠️  CHECK'
-                            print(f'[{time.strftime("%H:%M:%S")}]  '
-                                  f'Plate: {text:<12}  Conf: {conf:.2f}  '
-                                  f'{tag}  [{ocr.mode}]')
-            except Exception as e:
-                pass
+                        if conf >= args.ocr_conf:
+                            if now - seen_plates.get(text, 0) >= DEDUP_SEC:
+                                seen_plates[text] = now
+                                log_entries.append({
+                                    'plate': text,
+                                    'conf':  conf,
+                                    'valid': is_valid,
+                                    'time':  time.strftime('%H:%M:%S'),
+                                })
+                                save_collage(display, crop, text)
+                                tag = '✅ VALID' if is_valid else '⚠️  CHECK'
+                                print(f'[{time.strftime("%H:%M:%S")}]  '
+                                      f'Plate: {text:<12}  Conf: {conf:.2f}  '
+                                      f'{tag}  [{ocr.mode}]')
+                except Exception as e:
+                    print(f'[OCR ERROR] {e}')
 
         # ── HUD ───────────────────────────────────────────────────────────
         cv2.putText(display, f'FPS: {fps_display:.1f}',
