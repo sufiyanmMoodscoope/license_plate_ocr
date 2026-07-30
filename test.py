@@ -8,6 +8,7 @@ import threading
 import shutil
 import numpy as np
 from datetime import datetime
+from urllib.parse import urlparse
 from ultralytics import YOLO
 from tracker.plate_tracker import PlateTracker
 
@@ -210,6 +211,60 @@ def save_collage(full_frame, crop, text, out_dir='images'):
     print(f'[SAVED] {os.path.join(out_dir, filename)}')
 
 
+def deblur_crop(img, strength=1.0):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+    enhanced = clahe.apply(gray)
+    blur = cv2.GaussianBlur(enhanced, (0, 0), 1.5)
+    sharpened = cv2.addWeighted(enhanced, 1.0 + 0.6 * strength, blur, -0.6 * strength, 0)
+    kernel = np.array([[0, -0.5, 0], [-0.5, 3, -0.5], [0, -0.5, 0]], dtype=np.float32)
+    sharpened = cv2.filter2D(sharpened, -1, kernel)
+    return cv2.cvtColor(sharpened, cv2.COLOR_GRAY2BGR)
+
+
+# ─────────────────────────────────────────────
+# ONVIF SHUTTER CONTROL
+# ─────────────────────────────────────────────
+class OnvifShutter:
+    def __init__(self, ip, port, user, password, shutter_speed):
+        self.shutter_speed = shutter_speed
+        self.device = None
+        self.imaging = None
+        self.video_source_token = None
+        try:
+            from onvif import ONVIFCamera
+            self.device = ONVIFCamera(ip, port, user, password)
+            self.imaging = self.device.create_imaging_service()
+            self.media = self.device.create_media_service()
+            profiles = self.media.GetProfiles()
+            if not profiles:
+                print('[ONVIF] No media profiles found')
+                return
+            token = profiles[0].VideoSourceConfiguration.SourceToken
+            self.video_source_token = str(token)
+            self._set()
+            print(f'[ONVIF] Shutter set to 1/{1/shutter_speed:.0f}s')
+        except Exception as e:
+            print(f'[ONVIF] Init failed: {e}')
+
+    def _set(self):
+        if not self.imaging or not self.video_source_token:
+            return
+        try:
+            settings = self.imaging.GetImagingSettings({'VideoSourceToken': self.video_source_token})
+            settings.Exposure.Mode = 'MANUAL'
+            settings.Exposure.ExposureTime = self.shutter_speed
+            self.imaging.SetImagingSettings({
+                'VideoSourceToken': self.video_source_token,
+                'ImagingSettings': settings
+            })
+        except Exception as e:
+            print(f'[ONVIF] Set shutter failed: {e}')
+
+    def close(self):
+        pass
+
+
 # ─────────────────────────────────────────────
 # FFMPEG RTSP CAPTURE
 # ─────────────────────────────────────────────
@@ -352,6 +407,14 @@ def main():
     parser.add_argument('--track-iou', type=float, default=0.3)
     parser.add_argument('--skip', type=int, default=3)
     parser.add_argument('--ocr-mode', choices=['direct', 'two-step'], default='direct')
+    parser.add_argument('--deblur', type=float, default=1.0, nargs='?', const=1.0,
+                        help='Deblur strength 0-2 (default 1.0, pass 0 to disable)')
+    parser.add_argument('--onvif-ip', default=None)
+    parser.add_argument('--onvif-user', default='admin')
+    parser.add_argument('--onvif-pass', default='admin')
+    parser.add_argument('--onvif-port', type=int, default=80)
+    parser.add_argument('--shutter', type=float, default=0.000125,
+                        help='Shutter speed in seconds (default 0.000125 = 1/8000s). Requires --onvif-ip or RTSP source')
     parser.add_argument('--width',    type=int, default=1280)
     parser.add_argument('--height',   type=int, default=720)
     args = parser.parse_args()
@@ -366,6 +429,15 @@ def main():
 
     # ── Tracker ───────────────────────────────────────────────────────────
     tracker = None if args.no_track else PlateTracker(iou_threshold=args.track_iou)
+    crop_save_timers = {}
+
+    # ── ONVIF shutter ──────────────────────────────────────────────────
+    onvif = None
+    is_rtsp = args.source.lower().startswith('rtsp://') or args.source.lower().startswith('rtsps://')
+    if is_rtsp:
+        onvif_ip = args.onvif_ip or urlparse(args.source).hostname
+        onvif = OnvifShutter(onvif_ip, args.onvif_port, args.onvif_user,
+                              args.onvif_pass, args.shutter)
 
     # ── Window ────────────────────────────────────────────────────────────
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
@@ -455,12 +527,18 @@ def main():
                 ocr_input = crop
                 if args.ocr_mode == 'two-step':
                     os.makedirs('crops', exist_ok=True)
+                    save_key = track_id if track_id is not None else f'x{x1}_{y1}'
                     crop_path = os.path.join('crops', f'crop_{frame_count}_{track_id or 0}.jpg')
-                    cv2.imwrite(crop_path, crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                    ocr_input = cv2.imread(crop_path)
-                    if ocr_input is None:
-                        continue
+                    if now - crop_save_timers.get(save_key, 0) >= 3:
+                        crop_save_timers[save_key] = now
+                        cv2.imwrite(crop_path, crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                    if os.path.exists(crop_path):
+                        ocr_input = cv2.imread(crop_path)
+                        if ocr_input is None:
+                            continue
                 try:
+                    if args.deblur > 0:
+                        ocr_input = deblur_crop(ocr_input, args.deblur)
                     for text, conf in ocr.run(ocr_input):
                         text = text.replace('_', '').strip().upper()
                         if not text:
@@ -511,6 +589,10 @@ def main():
                     (10, 56), FONT, 0.6, (200, 200, 200), 1, cv2.LINE_AA)
         cv2.putText(display, f'OCR: [{ocr.mode}] [{args.ocr_mode}]',
                     (10, 80), FONT, 0.5, (150, 150, 150), 1, cv2.LINE_AA)
+        if onvif and onvif.shutter_speed:
+            ss_text = f'Shutter: 1/{1/onvif.shutter_speed:.0f}s'
+            cv2.putText(display, ss_text,
+                        (10, 104), FONT, 0.5, (150, 150, 150), 1, cv2.LINE_AA)
         cv2.putText(display, 'Q/ESC to quit',
                     (args.width - 160, 28), FONT, 0.5, (150, 150, 150), 1, cv2.LINE_AA)
 
