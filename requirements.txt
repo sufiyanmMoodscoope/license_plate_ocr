@@ -1,7 +1,20 @@
-tensorflow==2.15.0
-opencv-python==4.9.0.80
+# Core ML / OCR pipeline (license_plate.py + test.py)
+tensorflow==2.16.1
+keras==3.14.0
 numpy==1.26.4
+opencv-python==4.9.0.80
 pillow==10.3.0
 matplotlib==3.8.4
 scipy==1.13.1
 tqdm==4.66.4
+ultralytics==8.4.115
+onnxruntime==1.28.0
+fast-plate-ocr==1.1.0
+
+# Database (license_plate.py)
+sqlalchemy==2.0.51
+psycopg2-binary
+
+# ONVIF (only needed when running test.py camera mode)
+onvif-zeep==0.2.12
+zeep==4.3.3

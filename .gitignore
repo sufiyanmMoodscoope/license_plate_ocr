@@ -40,3 +40,19 @@ Thumbs.db
 images/
 crops/
 
+tracker/plate_tracker.cpython-310-x86_64-linux-gnu.so
+tracker/plate_tracker.cpython-312-x86_64-linux-gnu.so
+
+processed_ocr_images
+testing_images
+test_plates
+test_ocr
+license_plate.py
+config.py
+media
+ocr_test
+tracker
+
+vahaan_data
+vahan_valid
+vahan_Invalid

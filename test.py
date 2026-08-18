@@ -6,6 +6,7 @@ import os
 import subprocess
 import threading
 import shutil
+import collections
 import numpy as np
 from datetime import datetime
 from urllib.parse import urlparse
@@ -34,6 +35,7 @@ VOCAB = list('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ') + ['_']   # 37 chars
 
 HSRP_PATTERN = re.compile(r'^[A-Z]{2}\d{1,2}[A-Z]{1,2}\d{4}$')
 BH_PATTERN   = re.compile(r'^\d{2}BH\d{4}[A-Z]{1,2}$')
+# OLD_PATTERN  = re.compile(r'^[A-Z]{2}\d{2}[A-Z0-9]{1,2}\d{2,4}$')  # old-format state plates, e.g. TS07 0E 33
 
 # ─────────────────────────────────────────────
 # DISPLAY CONFIG
@@ -49,10 +51,13 @@ SIDEBAR_W       = 320
 # ─────────────────────────────────────────────
 # OCR BACKEND
 # ─────────────────────────────────────────────
+ENSEMBLE_CONF = 0.7   # if custom model is below this, also run fallback model
+
 class OCRBackend:
     def __init__(self):
-        self.mode  = None
-        self.model = None
+        self.mode     = None
+        self.model    = None
+        self.fallback = None
 
         if os.path.isfile(CUSTOM_KERAS_PATH):
             self._load_custom()
@@ -100,19 +105,48 @@ class OCRBackend:
         self.mode = 'fallback'
         print(f'[INFO] Fallback OCR model loaded: {FALLBACK_OCR_MODEL}')
 
-    # ── Unified inference ─────────────────────────────────────────────────
-    def run(self, crop):
-        if self.mode == 'custom':
-            return self._run_custom(crop)
-        return self._run_fallback(crop)
+    # ── Lazy fallback loader (for ensemble in custom mode) ────────────────
+    def _get_fallback(self):
+        if self.fallback is None:
+            try:
+                from fast_plate_ocr import LicensePlateRecognizer
+                self.fallback = LicensePlateRecognizer(
+                    FALLBACK_OCR_MODEL,
+                    plate_config_path=PLATE_CONFIG if os.path.isfile(PLATE_CONFIG) else None
+                )
+                print(f'[INFO] Fallback OCR model loaded for ensemble: {FALLBACK_OCR_MODEL}')
+            except Exception as e:
+                print(f'[WARN] Fallback model load failed: {e}')
+                self.fallback = False
+        return self.fallback or None
 
-    def _run_fallback(self, crop):
-        results = self.model.run(crop, return_confidence=True)
+    # ── Unified inference (ensemble) ──────────────────────────────────────
+    def run(self, crop):
+        """Return list of (text, conf, source). In custom mode the fallback
+        model is also consulted when the custom model is below ENSEMBLE_CONF."""
+        out = []
+        if self.mode == 'custom':
+            custom = self._run_custom(crop)
+            out.extend((t, c, 'custom') for t, c in custom)
+            best = max((c for _, c in custom), default=0.0)
+            if best < ENSEMBLE_CONF:
+                fb = self._get_fallback()
+                if fb is not None:
+                    out.extend((t, c, 'fallback') for t, c in self._run_fallback(fb, crop))
+        else:
+            out.extend((t, c, 'fallback') for t, c in self._run_fallback(self.model, crop))
+        return out
+
+    def _run_fallback(self, recognizer, crop):
+        results = recognizer.run(crop, return_confidence=True)
         out = []
         for pred in results:
-            text = pred.text if hasattr(pred, 'text') else str(pred)
-            conf = pred.confidence if hasattr(pred, 'confidence') else 1.0
-            out.append((text, float(conf)))
+            text = getattr(pred, 'plate', None) or getattr(pred, 'text', None)
+            if text is None:
+                text = str(pred)
+            conf = getattr(pred, 'region_prob',
+                           getattr(pred, 'confidence', 1.0))
+            out.append((str(text), float(conf)))
         return out
 
     def _run_custom(self, crop):
@@ -149,10 +183,93 @@ class OCRBackend:
 # ─────────────────────────────────────────────
 # HELPERS
 # ─────────────────────────────────────────────
+class VoteBank:
+    """
+    Temporal voting per track: single-frame OCR flickers on blurry plates,
+    so we accumulate readings per track ID and only emit the majority winner
+    once it has enough votes with a clear majority.
+    """
+    def __init__(self, min_votes=5, min_share=0.25, min_conf=0.25):
+        self.bank = {}
+        self.locked = set()
+        self.min_votes  = min_votes
+        self.min_share  = min_share
+        self.min_conf   = min_conf
+
+    def add(self, key, text, conf):
+        if conf < self.min_conf:
+            return None
+        d = self.bank.setdefault(key, {'votes': collections.Counter(), 'confs': {}})
+        d['votes'][text] += 1
+        d['confs'].setdefault(text, []).append(conf)
+        if key in self.locked:
+            return None
+        top, n = d['votes'].most_common(1)[0]
+        second = d['votes'].most_common(2)[1][1] if len(d['votes']) > 1 else 0
+        total = sum(d['votes'].values())
+        if (n >= self.min_votes and n / total >= self.min_share
+                and n - second >= 3):
+            self.locked.add(key)
+            return top, float(np.mean(d['confs'][top]))
+        return None
+
+    def winner(self, key):
+        d = self.bank.get(key)
+        if not d:
+            return None
+        top, n = d['votes'].most_common(1)[0]
+        if n >= self.min_votes:
+            return top, float(np.mean(d['confs'][top]))
+        return None
+
+    def flush_all(self):
+        for key in list(self.bank):
+            w = self.winner(key)
+            if w:
+                yield key, w
+
+
 def validate_plate(text):
     text = text.replace('_', '').strip().upper()
     if HSRP_PATTERN.match(text) or BH_PATTERN.match(text):
         return text, True
+    return text, False
+
+
+def correct_plate(text):
+    """Validate OCR text against the plate formats; if it does not match,
+    retry after fixing common OCR letter/digit confusions (Z read as 2,
+    O as 0, I/L as 1, S as 5, B as 8, ...). Returns (text, is_valid)."""
+    text = text.replace('_', '').strip().upper()
+    patterns = (HSRP_PATTERN, BH_PATTERN)
+
+    def matches(t):
+        return any(p.match(t) for p in patterns)
+
+    if matches(text):
+        return text, True
+
+    L2D = {'O': '0', 'D': '0', 'Q': '0', 'I': '1', 'L': '1', 'Z': '2',
+           'S': '5', 'G': '6', 'T': '7', 'B': '8'}
+    D2L = {'0': 'O', '1': 'I', '2': 'Z', '5': 'S', '8': 'B'}
+    opts = [(ch, L2D.get(ch, D2L.get(ch, ch))) for ch in text]
+
+    def gen(i, cur, subs):
+        if i == len(text):
+            yield ''.join(cur)
+            return
+        orig, fixed = opts[i]
+        for cand in (orig, fixed) if fixed != orig else (orig,):
+            nsubs = subs + (0 if cand == orig else 1)
+            if nsubs > 4:
+                continue
+            cur.append(cand)
+            yield from gen(i + 1, cur, nsubs)
+            cur.pop()
+
+    for cand in gen(0, [], 0):
+        if matches(cand):
+            return cand, True
     return text, False
 
 
@@ -242,19 +359,22 @@ class OnvifShutter:
                 return
             token = profiles[0].VideoSourceConfiguration.SourceToken
             self.video_source_token = str(token)
-            self._set()
-            print(f'[ONVIF] Shutter set to 1/{1/shutter_speed:.0f}s')
+            ok = self._set()
+            if ok:
+                print(f'[ONVIF] Shutter set to 1/{1/shutter_speed:.0f}s')
+            else:
+                print(f'[ONVIF] Shutter control not available on this camera')
         except Exception as e:
             print(f'[ONVIF] Init failed: {e}')
 
     def _set(self):
         if not self.imaging or not self.video_source_token:
-            return
+            return False
         try:
             settings = self.imaging.GetImagingSettings({'VideoSourceToken': self.video_source_token})
             if settings.Exposure is None:
-                from onvif import ONVIFCamera
-                expose = self.imaging.CreateType('Exposure')
+                expose = self.imaging.zeep_client.get_type(
+                    '{http://www.onvif.org/ver10/schema}Exposure')()
                 expose.Mode = 'MANUAL'
                 expose.ExposureTime = self.shutter_speed
                 settings.Exposure = expose
@@ -263,10 +383,13 @@ class OnvifShutter:
                 settings.Exposure.ExposureTime = self.shutter_speed
             self.imaging.SetImagingSettings({
                 'VideoSourceToken': self.video_source_token,
-                'ImagingSettings': settings
+                'ImagingSettings': settings,
+                'ForcePersistence': True
             })
+            return True
         except Exception as e:
             print(f'[ONVIF] Set shutter failed: {e}')
+            return False
 
     def close(self):
         pass
@@ -422,8 +545,8 @@ def main():
     parser.add_argument('--track-iou', type=float, default=0.3)
     parser.add_argument('--skip', type=int, default=3)
     parser.add_argument('--ocr-mode', choices=['direct', 'two-step'], default='direct')
-    parser.add_argument('--deblur', type=float, default=1.0, nargs='?', const=1.0,
-                        help='Deblur strength 0-2 (default 1.0, pass 0 to disable)')
+    parser.add_argument('--deblur', type=float, default=0.0, nargs='?', const=1.0,
+                        help='Deblur strength 0-2 (default 0 = disabled, degrades OCR on blurry footage)')
     parser.add_argument('--onvif-ip', default=None)
     parser.add_argument('--onvif-user', default='admin')
     parser.add_argument('--onvif-pass', default='admin')
@@ -461,6 +584,7 @@ def main():
     cap         = open_source(args.source, args.width, args.height)
     seen_plates = {}
     log_entries = []
+    vote_bank   = VoteBank()
     DEDUP_SEC   = 5
     frame_count = 0
     fps_timer   = time.time()
@@ -554,7 +678,15 @@ def main():
                 try:
                     if args.deblur > 0:
                         ocr_input = deblur_crop(ocr_input, args.deblur)
-                    for text, conf in ocr.run(ocr_input):
+
+                    results = ocr.run(ocr_input)
+
+                    # Single-frame pass: only the custom model emits directly
+                    # (its confidence is trustworthy on sharp crops); fallback
+                    # readings are resolved by the vote below instead.
+                    for text, conf, src in results:
+                        if src != 'custom':
+                            continue
                         text = text.replace('_', '').strip().upper()
                         if not text:
                             continue
@@ -586,6 +718,36 @@ def main():
                                 print(f'[{time.strftime("%H:%M:%S")}]  '
                                       f'Plate: {text:<12}  Conf: {conf:.2f}  '
                                       f'{tag}  [{ocr.mode}]')
+
+                    # Voting pass: smooth flicker across frames per track.
+                    # Only the best reading of the frame votes, so the more
+                    # reliable model dominates the vote.
+                    if results:
+                        vtext, vconf, _ = max(results, key=lambda r: r[1])
+                        vkey = track_id if track_id is not None else f'x{x1//16}_{y1//16}'
+                        winner = vote_bank.add(vkey, vtext, vconf)
+                    if winner:
+                        vtext, vconf = winner
+                        if now - seen_plates.get(vtext, 0) >= DEDUP_SEC:
+                            seen_plates[vtext] = now
+                            vtext_c, v_is_valid = validate_plate(vtext)
+                            vcolor = BOX_VALID if (v_is_valid and vconf >= args.ocr_conf) \
+                                     else BOX_CHECK if vconf >= args.ocr_conf \
+                                     else BOX_LOW
+                            cv2.rectangle(display, (x1, y1), (x2, y2), vcolor, 2)
+                            draw_label(display, f'{vtext}  {vconf:.2f}  (vote)',
+                                       x1, y1, vcolor)
+                            log_entries.append({
+                                'plate': vtext,
+                                'conf':  vconf,
+                                'valid': v_is_valid,
+                                'time':  time.strftime('%H:%M:%S'),
+                            })
+                            save_collage(display, crop, vtext)
+                            tag = '✅ VALID' if v_is_valid else '⚠️  CHECK'
+                            print(f'[{time.strftime("%H:%M:%S")}]  '
+                                  f'Plate: {vtext:<12}  Conf: {vconf:.2f}  '
+                                  f'{tag}  [vote/{ocr.mode}]')
                 except Exception as e:
                     print(f'[OCR ERROR] {e}')
 
@@ -621,6 +783,23 @@ def main():
 
     cap.release()
     cv2.destroyAllWindows()
+
+    # Flush pending votes (e.g. video file ends while a plate is still voting)
+    for vkey, (vtext, vconf) in vote_bank.flush_all():
+        if vtext in seen_plates:
+            continue
+        seen_plates[vtext] = time.time()
+        vtext_c, v_is_valid = validate_plate(vtext)
+        log_entries.append({
+            'plate': vtext,
+            'conf':  vconf,
+            'valid': v_is_valid,
+            'time':  time.strftime('%H:%M:%S'),
+        })
+        tag = '✅ VALID' if v_is_valid else '⚠️  CHECK'
+        print(f'[{time.strftime("%H:%M:%S")}]  '
+              f'Plate: {vtext:<12}  Conf: {vconf:.2f}  '
+              f'{tag}  [vote/flush]')
 
     print(f'\n{"─"*60}')
     print(f'[INFO] Frames: {frame_count}  |  Unique plates: {len(seen_plates)}')
