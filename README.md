@@ -11,7 +11,7 @@ pip install -r requirements.txt
 pip install fast_plate_ocr ultralytics onvif-zeep
 ```
 
-### Build the C++ tracker (required)
+### Build the C++ tracker
 
 The C++ plate tracker must be compiled for your Python version:
 
